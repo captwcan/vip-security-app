@@ -541,59 +541,7 @@ DASHBOARD_REFRESH_CSS = """
 """
 
 
-def render_dashboard(df):
-    st.markdown(DASHBOARD_REFRESH_CSS, unsafe_allow_html=True)
-    data = prepare_dashboard_data(df)
-    approved = data[data["Approval Status"] == "อนุมัติแล้ว"].copy()
-    today = bangkok_today()
-    filter_col, month_col = st.columns([1.2, 1])
-    with filter_col:
-        period = st.radio("🔍 มุมมองข้อมูล", ["สถิติสะสม (All-time)", "สถิติรายเดือน (Monthly)"],
-                          horizontal=True, key="dashboard_period", on_change=reset_history_page)
-    selected_month = None
-    df_filtered = approved
-    with month_col:
-        if period == "สถิติรายเดือน (Monthly)":
-            months = sorted(approved["Month-Year"].dropna().unique(), reverse=True)
-            if months:
-                selected_month = st.selectbox("📅 เลือกเดือน/ปี", months, format_func=to_thai_month_year,
-                                               key="dashboard_month", on_change=reset_history_page)
-                df_filtered = approved[approved["Month-Year"] == selected_month]
-            else:
-                st.caption("ยังไม่มีภารกิจที่ระบุเดือน")
-    period_caption = to_thai_month_year(selected_month) if selected_month else "ทุกช่วงเวลา"
-    pending = df_filtered[df_filtered["Report Status"] == "ยังไม่ส่ง"]
-    pending_past = int((pending["Date_Obj"] <= pd.Timestamp(today)).sum())
-    pending_future = int((pending["Date_Obj"] > pd.Timestamp(today)).sum())
-    pending_unknown = int(pending["Date_Obj"].isna().sum())
-    pending_caption = f"ที่ผ่านมา {pending_past:,} · ล่วงหน้า {pending_future:,}"
-    if pending_unknown:
-        pending_caption += f" · ไม่ระบุวันที่ {pending_unknown:,}"
-    count_col, approval_col, report_col = st.columns(3)
-    with count_col:
-        st.markdown(summary_card("🎯 ภารกิจที่อนุมัติแล้ว", len(df_filtered), period_caption), unsafe_allow_html=True)
-    with approval_col:
-        approval_count = int((data["Approval Status"] == "รอเห็นชอบ").sum())
-        approval_tone = "vip-summary-approval-pending" if approval_count else "vip-summary-approval"
-        st.markdown(summary_card("⏳ รอเห็นชอบ (Admin)", approval_count, "ทั้งระบบ", approval_tone), unsafe_allow_html=True)
-    with report_col:
-        with st.container(key="dashboard_summary_pending", gap=None):
-            st.button("📄 ยังไม่ส่งรายงาน →", key="show_pending_reports", on_click=show_pending_reports,
-                      help="ดูภารกิจที่ยังไม่ส่งรายงานในช่วงเวลาที่เลือก")
-            st.markdown(f'<div class="vip-summary-number">{len(pending):,}<small> รายการ</small></div>'
-                        f'<div class="vip-summary-caption">{escape(pending_caption)}</div>', unsafe_allow_html=True)
-    latest = filter_mission_history(approved, today)
-    if not latest.empty:
-        row = latest.iloc[0]
-        st.markdown('<div class="vip-latest"><div class="vip-latest-top"><span>ภารกิจล่าสุดที่ปฏิบัติงานแล้ว · ทั้งระบบ</span><strong>'
-                    + escape(mission_when(row)) + '</strong></div><div class="vip-latest-title">'
-                    + escape(mission_text(row["Mission Name"], "ยังไม่ระบุชื่อภารกิจ")) + '</div></div>', unsafe_allow_html=True)
-    else:
-        st.info("ยังไม่มีภารกิจที่ปฏิบัติงานแล้ว")
-    if data.empty:
-        st.info("ยังไม่มีข้อมูลภารกิจ")
-    render_mission_history(df_filtered, today)
-    st.divider()
+def render_upcoming_missions(df_filtered, today):
     st.subheader("🚀 งานที่กำลังจะมาถึง (Upcoming Missions)")
 
     upcoming_df = df_filtered.copy()
@@ -634,7 +582,7 @@ def render_dashboard(df):
         st.info("🎉 ไม่มีภารกิจที่กำลังจะมาถึงในช่วงเวลานี้")
 
 
-    st.divider()
+def render_leaderboard(df_filtered):
     st.subheader("🏆 สถิติการปฏิบัติงาน (Leaderboard)")
 
     stats = []
@@ -694,6 +642,70 @@ def render_dashboard(df):
 
     st.markdown('<div class="vip-leaderboard-legend"><span>ค่าน้อยที่สุด:</span><span><b style="background:#ffffe0">นอกเวลา</b></span><span><b style="background:#ffcccc">วันหยุด</b></span><span><b style="background:#cce5ff">ทำรายงาน</b></span></div>', unsafe_allow_html=True)
     st.caption("ทำรายงาน = จำนวนครั้งที่ได้รับมอบหมายเป็นผู้ทำรายงานผล")
+
+
+def render_dashboard(df, entry_mode=False):
+    st.markdown(DASHBOARD_REFRESH_CSS, unsafe_allow_html=True)
+    data = prepare_dashboard_data(df)
+    approved = data[data["Approval Status"] == "อนุมัติแล้ว"].copy()
+    today = bangkok_today()
+    filter_col, month_col = st.columns([1.2, 1])
+    with filter_col:
+        period = st.radio("🔍 มุมมองข้อมูล", ["สถิติสะสม (All-time)", "สถิติรายเดือน (Monthly)"],
+                          horizontal=True, key="dashboard_period", on_change=reset_history_page)
+    selected_month = None
+    df_filtered = approved
+    with month_col:
+        if period == "สถิติรายเดือน (Monthly)":
+            months = sorted(approved["Month-Year"].dropna().unique(), reverse=True)
+            if months:
+                selected_month = st.selectbox("📅 เลือกเดือน/ปี", months, format_func=to_thai_month_year,
+                                               key="dashboard_month", on_change=reset_history_page)
+                df_filtered = approved[approved["Month-Year"] == selected_month]
+            else:
+                st.caption("ยังไม่มีภารกิจที่ระบุเดือน")
+    if entry_mode:
+        render_leaderboard(df_filtered)
+        st.divider()
+        render_upcoming_missions(df_filtered, today)
+        return
+
+    period_caption = to_thai_month_year(selected_month) if selected_month else "ทุกช่วงเวลา"
+    pending = df_filtered[df_filtered["Report Status"] == "ยังไม่ส่ง"]
+    pending_past = int((pending["Date_Obj"] <= pd.Timestamp(today)).sum())
+    pending_future = int((pending["Date_Obj"] > pd.Timestamp(today)).sum())
+    pending_unknown = int(pending["Date_Obj"].isna().sum())
+    pending_caption = f"ที่ผ่านมา {pending_past:,} · ล่วงหน้า {pending_future:,}"
+    if pending_unknown:
+        pending_caption += f" · ไม่ระบุวันที่ {pending_unknown:,}"
+    count_col, approval_col, report_col = st.columns(3)
+    with count_col:
+        st.markdown(summary_card("🎯 ภารกิจที่อนุมัติแล้ว", len(df_filtered), period_caption), unsafe_allow_html=True)
+    with approval_col:
+        approval_count = int((data["Approval Status"] == "รอเห็นชอบ").sum())
+        approval_tone = "vip-summary-approval-pending" if approval_count else "vip-summary-approval"
+        st.markdown(summary_card("⏳ รอเห็นชอบ (Admin)", approval_count, "ทั้งระบบ", approval_tone), unsafe_allow_html=True)
+    with report_col:
+        with st.container(key="dashboard_summary_pending", gap=None):
+            st.button("📄 ยังไม่ส่งรายงาน →", key="show_pending_reports", on_click=show_pending_reports,
+                      help="ดูภารกิจที่ยังไม่ส่งรายงานในช่วงเวลาที่เลือก")
+            st.markdown(f'<div class="vip-summary-number">{len(pending):,}<small> รายการ</small></div>'
+                        f'<div class="vip-summary-caption">{escape(pending_caption)}</div>', unsafe_allow_html=True)
+    latest = filter_mission_history(approved, today)
+    if not latest.empty:
+        row = latest.iloc[0]
+        st.markdown('<div class="vip-latest"><div class="vip-latest-top"><span>ภารกิจล่าสุดที่ปฏิบัติงานแล้ว · ทั้งระบบ</span><strong>'
+                    + escape(mission_when(row)) + '</strong></div><div class="vip-latest-title">'
+                    + escape(mission_text(row["Mission Name"], "ยังไม่ระบุชื่อภารกิจ")) + '</div></div>', unsafe_allow_html=True)
+    else:
+        st.info("ยังไม่มีภารกิจที่ปฏิบัติงานแล้ว")
+    if data.empty:
+        st.info("ยังไม่มีข้อมูลภารกิจ")
+    st.divider()
+    render_upcoming_missions(df_filtered, today)
+    st.divider()
+    render_leaderboard(df_filtered)
+    render_mission_history(df_filtered, today)
 
 # ==========================================
 # 5. UI Components (Main Structure)
@@ -788,8 +800,7 @@ if choice == "📝 ลงข้อมูลภารกิจ" and st.session_st
                 st.rerun()
 
     with col_right:
-        st.subheader("📊 สถิติการปฏิบัติงาน")
-        render_dashboard(df)
+        render_dashboard(df, entry_mode=True)
 
 elif choice == "✅ ภารกิจรอเห็นชอบ" and st.session_state["is_admin"]:
     st.header("✅ ระบบจัดการการอนุมัติภารกิจ (รอเห็นชอบ)")
