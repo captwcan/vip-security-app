@@ -4,7 +4,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 import uuid
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import time
 from html import escape
 
@@ -267,18 +267,29 @@ def approve_mission(mission_id):
         st.cache_data.clear()
 
 def update_mission_details(mission_id, status, details):
+    if not st.session_state.get("is_admin", False):
+        st.error("กรุณาเข้าสู่ระบบ Admin เพื่ออัปเดตรายงาน")
+        return False
     if not sheet:
         st.error("ไม่สามารถอัปเดตได้: ยังไม่ได้เชื่อมต่อ Google Sheets")
-        return
-        
-    cell = sheet.find(mission_id)
-    if cell:
-        row_idx = cell.row
-        sheet.update_cell(row_idx, 8, str(status))
-        sheet.update_cell(row_idx, 9, str(details))
-        st.cache_data.clear()
-    else:
-        st.error(f"ไม่พบ Mission ID: {mission_id} ในฐานข้อมูล")
+        return False
+    if not str(mission_id).strip() or status not in ("ยังไม่ส่ง", "ส่งแล้ว"):
+        st.error("ข้อมูลรายงานไม่ถูกต้อง กรุณาโหลดข้อมูลใหม่")
+        return False
+    try:
+        cell = sheet.find(str(mission_id), in_column=1, case_sensitive=True)
+        if cell is None:
+            st.error("ไม่พบภารกิจนี้ กรุณาโหลดข้อมูลใหม่")
+            return False
+        # Save both fields together and keep notes as literal text.
+        sheet.update(range_name=f"H{cell.row}:I{cell.row}",
+                     values=[[status, str(details)]], value_input_option="RAW")
+        get_data.clear()
+        return True
+    except Exception:
+        st.error("บันทึกรายงานไม่สำเร็จ กรุณาลองอีกครั้ง ข้อมูลที่กรอกยังอยู่ในฟอร์ม")
+        return False
+
 
 def delete_mission(mission_id):
     if not sheet:
@@ -329,323 +340,360 @@ def build_upcoming_mission_card(row, is_next=False):
     ])
 
 
-def render_dashboard(df):
-    if not df.empty:
-        # 1. ส่วนตัวกรองข้อมูล (Filter Bar)
-        df_filtered = df[df['Approval Status'] == 'อนุมัติแล้ว'].copy()
-        if df_filtered.empty:
-            st.info("ยังไม่มีภารกิจที่ได้รับการอนุมัติ")
-            return
-            
-        df_filtered['Date_Obj'] = pd.to_datetime(df_filtered['Date'], errors='coerce')
-        df_filtered['Month-Year'] = df_filtered['Date_Obj'].dt.strftime('%Y-%m')
-        
-        with st.container():
-            col_filter1, col_filter2 = st.columns([1.2, 1])
-            with col_filter1:
-                filter_type = st.radio("🔍 มุมมองข้อมูล", ["สถิติสะสม (All-time)", "สถิติรายเดือน (Monthly)"], horizontal=True)
-            with col_filter2:
-                selected_thai_month = None
-                if filter_type == "สถิติรายเดือน (Monthly)":
-                    months_raw = sorted(df_filtered['Month-Year'].dropna().unique(), reverse=True)
-                    if months_raw:
-                        month_options = {raw: to_thai_month_year(raw) for raw in months_raw}
-                        selected_thai_month = st.selectbox("📅 เลือกเดือน/ปี", list(month_options.values()))
-                        selected_raw_month = [k for k, v in month_options.items() if v == selected_thai_month][0]
-                        df_filtered = df_filtered[df_filtered['Month-Year'] == selected_raw_month]
+def mission_text(value, default="ยังไม่ระบุ"):
+    if value is None or pd.isna(value):
+        return default
+    return str(value).strip() or default
 
-        # 2. คำนวณค่าสถิติสำหรับ Key Metrics Cards ด้านบนสุด
-        metric_label = f"ภารกิจเดือน{selected_thai_month}" if filter_type == "สถิติรายเดือน (Monthly)" and selected_thai_month else "ภารกิจสะสมทั้งหมด"
-        total_missions_count = len(df_filtered)
-        
-        # นับภารกิจรอเห็นชอบ (Admin) ทั้งหมดในระบบ
-        pending_approval_count = len(df[df['Approval Status'] == 'รอเห็นชอบ'])
-        
-        # นับค้างส่งรายงาน (จากภารกิจที่อนุมัติแล้วในช่วงที่เลือก)
-        pending_reports_count = len(df_filtered[df_filtered['Report Status'] == 'ยังไม่ส่ง'])
-        
-        # ภารกิจล่าสุด (อ้างอิงจากวันที่ปฏิบัติงานจริง ที่ <= วันนี้)
-        today = datetime.today().date()
-        df_for_latest = df[df['Approval Status'] == 'อนุมัติแล้ว'].copy()
-        df_for_latest['Date_Obj'] = pd.to_datetime(df_for_latest['Date'], errors='coerce').dt.date
-        past_missions = df_for_latest[df_for_latest['Date_Obj'] <= today]
-        
-        if not past_missions.empty:
-            past_missions = past_missions.sort_values(by=['Date', 'Time'], ascending=[False, False])
-            latest_row = past_missions.iloc[0]
-            latest_name = str(latest_row['Mission Name'])
-            latest_date = to_thai_date(latest_row['Date'])
-            latest_time = str(latest_row['Time'])[:5] if pd.notna(latest_row['Time']) and str(latest_row['Time']).strip() else ""
-            latest_display = f"{latest_date}" + (f" เวลา {latest_time}" if latest_time else "")
-        else:
-            latest_name = "-"
-            latest_display = "ยังไม่มีภารกิจ"
 
-        # แสดงผล 4 Key Metrics Cards
-        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-        with m_col1:
-            with st.container(border=True):
-                st.metric(
-                    label=f"🎯 {metric_label}",
-                    value=f"{total_missions_count} ครั้ง",
-                    delta="อนุมัติแล้ว",
-                    delta_color="off"
-                )
-        with m_col2:
-            with st.container(border=True):
-                st.metric(
-                    label="⏳ รอเห็นชอบ (Admin)",
-                    value=f"{pending_approval_count} รายการ",
-                    delta="รอดำเนินการ" if pending_approval_count > 0 else "เรียบร้อยทั้งหมด",
-                    delta_color="inverse" if pending_approval_count > 0 else "normal"
-                )
-        with m_col3:
-            with st.container(border=True):
-                st.metric(
-                    label="⚠️ ค้างส่งรายงาน",
-                    value=f"{pending_reports_count} รายการ",
-                    delta="รอส่งผลปฏิบัติงาน" if pending_reports_count > 0 else "ส่งครบถ้วนแล้ว",
-                    delta_color="inverse" if pending_reports_count > 0 else "normal"
-                )
-        with m_col4:
-            with st.container(border=True):
-                display_latest = latest_name if len(latest_name) <= 18 else latest_name[:16] + "..."
-                st.metric(
-                    label="📌 ภารกิจล่าสุด",
-                    value=display_latest,
-                    delta=latest_display,
-                    delta_color="off",
-                    help=latest_name if len(latest_name) > 18 else None
-                )
+def bangkok_today():
+    return datetime.now(timezone(timedelta(hours=7))).date()
 
-        st.write("") # เว้นระยะสายตา
-        
-        st.divider()
-        # ==========================================
-        # งานที่กำลังจะมาถึง (Upcoming Missions)
-        # ==========================================
-        st.subheader("🚀 งานที่กำลังจะมาถึง (Upcoming Missions)")
-        
-        upcoming_df = df_filtered.copy()
-        upcoming_df['Date_Obj_DateOnly'] = pd.to_datetime(upcoming_df['Date'], errors='coerce').dt.date
-        upcoming_df = upcoming_df[upcoming_df['Date_Obj_DateOnly'] >= today]
-        
-        # เรียงลำดับจากวันที่ใกล้จะถึงที่สุดขึ้นก่อน (Ascending)
-        upcoming_df = upcoming_df.sort_values(by=['Date', 'Time'], ascending=[True, True])
-        
-        if not upcoming_df.empty:
-            st.markdown("""
+
+def prepare_dashboard_data(df):
+    data = df.copy()
+    defaults = {"Mission ID": "", "Mission Name": "", "Date": "", "Time": "",
+                "Day Type": "", "Dress Code": "ชุดสูท", "Officers": "", "Reporter": "",
+                "Report Status": "ยังไม่ส่ง", "Additional Details": "", "Approval Status": "อนุมัติแล้ว"}
+    for column, default in defaults.items():
+        if column not in data:
+            data[column] = default
+        data[column] = data[column].fillna(default).astype(str)
+    for column in ("Report Status", "Approval Status"):
+        data[column] = data[column].str.strip().replace("", defaults[column])
+    data["Date_Obj"] = pd.to_datetime(data["Date"], errors="coerce", format="ISO8601").dt.normalize()
+    data["Month-Year"] = data["Date_Obj"].dt.strftime("%Y-%m")
+    data["Time_Sort"] = data["Time"].str.strip().str[:5]
+    return data
+
+
+def filter_mission_history(data, today, scope="past", status="all", query=""):
+    result = data
+    day = pd.Timestamp(today)
+    if scope == "past":
+        result = result[result["Date_Obj"] <= day]
+    elif scope == "future":
+        result = result[result["Date_Obj"] > day]
+    if status != "all":
+        result = result[result["Report Status"] == ("ยังไม่ส่ง" if status == "pending" else "ส่งแล้ว")]
+    query = query.strip()
+    if query and not result.empty:
+        searchable = result[["Mission Name", "Officers", "Reporter"]].fillna("").agg(" ".join, axis=1)
+        result = result[searchable.str.contains(query, case=False, regex=False)]
+    return result.sort_values(["Date_Obj", "Time_Sort"], ascending=False, kind="stable", na_position="last")
+
+
+def reset_history_page():
+    st.session_state["history_page"] = 0
+
+
+def show_pending_reports():
+    st.session_state.update(history_scope="all", history_status="pending", history_query="", history_page=0)
+
+
+def change_history_page(offset):
+    st.session_state["history_page"] = max(0, st.session_state.get("history_page", 0) + offset)
+
+
+def mission_when(row):
+    date = to_thai_date(row.get("Date")) or "ยังไม่ระบุวันที่"
+    time_label = mission_text(row.get("Time"), "")[:5]
+    return f"{date} · {time_label} น." if time_label else f"{date} · ยังไม่ระบุเวลา"
+
+
+def summary_card(label, count, caption, tone=""):
+    return (f'<div class="vip-summary-card {tone}"><div class="vip-summary-label">{escape(label)}</div>'
+            f'<div class="vip-summary-number">{count:,}<small> รายการ</small></div>'
+            f'<div class="vip-summary-caption">{escape(caption)}</div></div>')
+
+
+def build_history_header(row, today):
+    date_label = to_thai_date(row.get("Date")) or "ยังไม่ระบุวันที่"
+    time_label = mission_text(row.get("Time"), "")[:5]
+    sent = row["Report Status"] == "ส่งแล้ว"
+    status_class = "sent" if sent else "pending"
+    date_obj = row["Date_Obj"]
+    timing = "ยังไม่ระบุวันที่" if pd.isna(date_obj) else ("งานล่วงหน้า" if date_obj > pd.Timestamp(today) else "งานที่ผ่านมา")
+    return ''.join([
+        '<div class="vip-history-row"><div><div class="vip-history-date">', escape(date_label),
+        '</div><div class="vip-history-time">', escape(f"{time_label} น." if time_label else "ยังไม่ระบุเวลา"),
+        '</div></div><div class="vip-history-description"><div class="vip-history-title">',
+        escape(mission_text(row.get("Mission Name"), "ยังไม่ระบุชื่อภารกิจ")),
+        '</div><div class="vip-history-reporter">ผู้ทำรายงาน: ', escape(mission_text(row.get("Reporter"))),
+        '</div></div><div class="vip-history-status"><span class="vip-report-', status_class, '">',
+        escape("✓ ส่งแล้ว" if sent else mission_text(row.get("Report Status"), "ยังไม่ส่ง")),
+        '</span><small>', timing, '</small></div></div>',
+    ])
+
+
+def render_mission_history(data, today):
+    st.divider()
+    st.subheader("📋 ประวัติภารกิจและการติดตามรายงาน")
+    st.caption("เรียงวันที่ล่าสุดก่อน · เปิดรายละเอียดเพื่อดูเจ้าหน้าที่และอัปเดตรายงาน")
+    if "report_saved" in st.session_state:
+        st.success(st.session_state.pop("report_saved"))
+    counts = {"past": int((data["Date_Obj"] <= pd.Timestamp(today)).sum()),
+              "future": int((data["Date_Obj"] > pd.Timestamp(today)).sum()), "all": len(data)}
+    labels = {"past": "งานที่ผ่านมา", "future": "งานล่วงหน้า", "all": "ทั้งหมด"}
+    st.radio("ช่วงภารกิจ", list(labels), key="history_scope", horizontal=True,
+             format_func=lambda value: f"{labels[value]} ({counts[value]:,})", on_change=reset_history_page)
+    search_col, status_col = st.columns([2, 1])
+    with search_col:
+        query = st.text_input("ค้นหาภารกิจ / เจ้าหน้าที่", key="history_query",
+                              placeholder="พิมพ์ชื่อภารกิจ ชื่อเจ้าหน้าที่ หรือผู้ทำรายงาน", on_change=reset_history_page)
+    with status_col:
+        status_labels = {"all": "ทุกสถานะ", "pending": "ยังไม่ส่งรายงาน", "sent": "ส่งรายงานแล้ว"}
+        status = st.selectbox("สถานะรายงาน", list(status_labels), key="history_status",
+                              format_func=status_labels.get, on_change=reset_history_page)
+    missing_dates = int(data["Date_Obj"].isna().sum())
+    if missing_dates:
+        st.caption(f"มี {missing_dates} รายการที่ยังไม่มีวันที่ถูกต้อง ดูได้ใน ‘ทั้งหมด’")
+    history = filter_mission_history(data, today, st.session_state["history_scope"], status, query)
+    size = 4
+    total = len(history)
+    page = min(max(0, st.session_state.get("history_page", 0)), max(0, (total - 1) // size))
+    st.session_state["history_page"] = page
+    if not total:
+        st.info("ไม่พบภารกิจตามเงื่อนไขที่เลือก")
+        return
+    for _, row in history.iloc[page * size:(page + 1) * size].iterrows():
+        mission_id = mission_text(row["Mission ID"], "")
+        token = uuid.uuid5(uuid.NAMESPACE_URL, mission_id or str(row.name)).hex
+        with st.container(key=f"mission_report_{token}", border=True):
+            st.markdown(build_history_header(row, today), unsafe_allow_html=True)
+            with st.expander("รายละเอียด / อัปเดตรายงาน" if st.session_state.get("is_admin", False) else "รายละเอียดภารกิจ"):
+                officers = [name.strip() for name in row["Officers"].split(",") if name.strip()]
+                officer_html = "".join(f"<li>{escape(name)}</li>" for name in officers) or "<li>ยังไม่ระบุ</li>"
+                st.markdown(''.join([
+                    '<div class="vip-history-details"><div><span>ประเภทวัน</span>', escape(mission_text(row["Day Type"])),
+                    '</div><div><span>การแต่งกาย</span>', escape(mission_text(row["Dress Code"], "ชุดสูท")),
+                    '</div><div><span>เจ้าหน้าที่ปฏิบัติงาน</span><ul>', officer_html,
+                    '</ul></div><div><span>ผู้ทำรายงานผล</span>', escape(mission_text(row["Reporter"])), '</div></div>',
+                ]), unsafe_allow_html=True)
+                if st.session_state.get("is_admin", False) and mission_id:
+                    form_key = f"report_{token}"
+                    with st.form(form_key, border=False):
+                        new_status = st.selectbox("สถานะรายงาน", ["ยังไม่ส่ง", "ส่งแล้ว"],
+                                                  index=1 if row["Report Status"] == "ส่งแล้ว" else 0, key=form_key + "_status")
+                        new_details = st.text_area("รายละเอียดเพิ่มเติม / การเบิกจ่าย", value=row["Additional Details"],
+                                                   height=90, key=form_key + "_details")
+                        submitted = st.form_submit_button("💾 บันทึกรายงานภารกิจนี้", type="primary")
+                    if submitted and update_mission_details(mission_id, new_status, new_details):
+                        st.session_state["report_saved"] = "บันทึกรายงานภารกิจเรียบร้อยแล้ว"
+                        st.rerun()
+                else:
+                    st.markdown('<div class="vip-history-notes"><span>รายละเอียดเพิ่มเติม / การเบิกจ่าย</span>'
+                                + escape(mission_text(row["Additional Details"], "ไม่มีข้อมูลเพิ่มเติม")) + '</div>', unsafe_allow_html=True)
+    range_col, previous_col, next_col = st.columns([3, 1, 1])
+    with range_col:
+        st.caption(f"แสดง {page * size + 1}–{min((page + 1) * size, total)} จาก {total:,} รายการ · หน้า {page + 1}/{(total - 1) // size + 1}")
+    with previous_col:
+        st.button("← ก่อนหน้า", key="history_previous", disabled=page == 0, on_click=change_history_page, args=(-1,))
+    with next_col:
+        st.button("ถัดไป →", key="history_next", disabled=(page + 1) * size >= total, on_click=change_history_page, args=(1,))
+
+
+DASHBOARD_REFRESH_CSS = """
 <style>
-.vip-upcoming-card { font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 14px; line-height: 1.65; color: #142438; background: #ffffff; border: 1px solid #dce3ed; border-radius: 9px; padding: 18px; margin-bottom: 14px; box-sizing: border-box; }
-.vip-upcoming-card * { box-sizing: border-box; }
-.vip-upcoming-card .vip-upcoming-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.vip-upcoming-card .vip-upcoming-label { color: #203e87; font-size: 12px; font-weight: 500; }
-.vip-upcoming-card .vip-upcoming-status { color: #246247; background: #eaf5ee; font-size: 12px; padding: 3px 8px; border-radius: 5px; white-space: nowrap; }
-.vip-upcoming-card h3.vip-upcoming-title { font-size: 15px; font-weight: 500; line-height: 1.65; margin: 0; padding: 0; white-space: pre-line; overflow-wrap: anywhere; }
-.vip-upcoming-card .vip-upcoming-info { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 12px; padding: 12px 0; border-top: 1px solid #dce3ed; border-bottom: 1px solid #dce3ed; }
-.vip-upcoming-card .vip-upcoming-meta { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
-.vip-upcoming-card .vip-upcoming-meta > span { flex: none; }
-.vip-upcoming-card .vip-upcoming-meta > div { min-width: 0; overflow-wrap: anywhere; }
-.vip-upcoming-card .vip-upcoming-meta-label { color: #596779; font-size: 12px; }
-.vip-upcoming-card .vip-upcoming-datetime { font-size: 14px; font-weight: 700; }
-.vip-upcoming-card .vip-upcoming-people { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; gap: 12px 22px; margin-top: 12px; }
-.vip-upcoming-card ul.vip-upcoming-officers { list-style: none; padding: 0; margin: 2px 0 0; }
-.vip-upcoming-card ul.vip-upcoming-officers li { padding: 0; margin: 0; }
-.vip-upcoming-card .vip-upcoming-reporter { margin-top: 2px; }
-@media (max-width: 560px) {
-  .vip-upcoming-card { padding: 15px; }
-  .vip-upcoming-card .vip-upcoming-info { flex-direction: column; gap: 9px; }
-  .vip-upcoming-card .vip-upcoming-people { grid-template-columns: minmax(0, 1fr); }
+.vip-summary-card, .st-key-dashboard_summary_pending { box-sizing: border-box; border: 1px solid #dce3ed; border-radius: 8px; background: #fff; padding: 13px 15px; min-height: 116px; }
+.vip-summary-label { color: #596779; font-size: 13px; }
+.vip-summary-number { color: #142438; font-size: 29px; font-weight: 600; line-height: 1.35; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.vip-summary-number small { font-size: 12px; font-weight: 400; }
+.vip-summary-caption { font-size: 12px; color: #596779; margin-top: 5px; overflow-wrap: anywhere; }
+.vip-summary-approval .vip-summary-number { color: #246247; }
+.vip-summary-approval-pending .vip-summary-number { color: #99621b; }
+.st-key-dashboard_summary_pending { gap: 0; }
+.st-key-dashboard_summary_pending button { border: 0; background: transparent; min-height: 0; padding: 0; color: #203e87; box-shadow: none; }
+.st-key-dashboard_summary_pending button p { font-size: 13px; }
+.st-key-dashboard_summary_pending .vip-summary-number { color: #99621b; }
+.vip-latest { border-left: 3px solid #203e87; border-radius: 0 6px 6px 0; padding: 12px 15px; background: #eef2f8; margin-top: 2px; }
+.vip-latest-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 15px; font-size: 12px; color: #596779; margin-bottom: 5px; }
+.vip-latest-top strong { color: #142438; }
+.vip-latest-title { font-size: 14px; font-weight: 500; line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; }
+[class*="st-key-mission_report_"] { background: #fff; border-radius: 8px; gap: 5px; }
+.vip-history-row { display: grid; grid-template-columns: 142px minmax(0, 1fr) 100px; gap: 14px; align-items: start; color: #142438; padding: 2px 0; }
+.vip-history-date { font-size: 13px; font-weight: 700; }
+.vip-history-time { font-size: 12px; color: #596779; margin-top: 3px; }
+.vip-history-title { font-size: 14px; font-weight: 500; line-height: 1.65; white-space: pre-line; overflow-wrap: anywhere; }
+.vip-history-reporter { font-size: 12px; color: #596779; margin-top: 5px; overflow-wrap: anywhere; }
+.vip-history-status { display: grid; justify-items: end; gap: 5px; font-size: 12px; }
+.vip-history-status > span { padding: 3px 8px; border-radius: 4px; white-space: nowrap; }
+.vip-history-status small { color: #596779; font-size: 11px; }
+.vip-report-sent { background: #eaf5ee; color: #246247; }
+.vip-report-pending { background: #fff4dc; color: #895719; }
+[class*="st-key-mission_report_"] details { border: 0; }
+[class*="st-key-mission_report_"] details summary { padding: 4px 0; color: #203e87; }
+[class*="st-key-mission_report_"] details summary p { font-size: 12px; }
+.vip-history-details { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px 20px; margin: 8px 0 15px; font-size: 13px; overflow-wrap: anywhere; }
+.vip-history-details span, .vip-history-notes span { display: block; font-size: 12px; color: #596779; margin-bottom: 3px; }
+.vip-history-details ul { list-style: none; margin: 0; padding: 0; }
+.vip-history-details li { padding: 0; margin: 0; }
+.vip-history-notes { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vip-leaderboard-legend { display: flex; flex-wrap: wrap; gap: 5px 14px; font-size: 12px; color: #596779; }
+.vip-leaderboard-legend b { padding: 1px 5px; color: #142438; border-radius: 3px; font-weight: 400; }
+@media (max-width: 640px) {
+  .vip-history-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .vip-history-description { grid-column: 1 / -1; grid-row: 2; }
+  .vip-history-status { grid-column: 2; grid-row: 1; }
+  .vip-history-details { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
-""", unsafe_allow_html=True)
-            for position, (_, mission) in enumerate(upcoming_df.iterrows()):
-                st.markdown(build_upcoming_mission_card(mission, is_next=position == 0), unsafe_allow_html=True)
-        else:
-            st.info("🎉 ไม่มีภารกิจที่กำลังจะมาถึงในช่วงเวลานี้")
+"""
 
-        # ==========================================
-        # สถิติการปฏิบัติงาน (Leaderboard) - แบบเดิม 100%
-        # ==========================================
-        st.divider()
-        st.subheader("🏆 สถิติการปฏิบัติงาน (Leaderboard)")
-        
-        stats = []
-        for officer in OFFICERS:
-            officer_missions = df_filtered[df_filtered['Officers'].fillna('').str.contains(officer)]
-            total_missions = len(officer_missions)
-            
-            normal_inside = len(officer_missions[officer_missions['Day Type'] == 'วันทำงานปกติ (ในเวลา)'])
-            normal_outside = len(officer_missions[officer_missions['Day Type'] == 'วันทำงานปกติ (นอกเวลา)'])
-            
-            holiday_days = len(officer_missions[officer_missions['Day Type'] == 'วันหยุด'])
-            reports_done = len(df_filtered[df_filtered['Reporter'] == officer])
-            stats.append({
-                "ชื่อเจ้าหน้าที่": officer,
-                "รวม": total_missions,
-                "ปกติ (ในเวลา)": normal_inside,
-                "ปกติ (นอกเวลา)": normal_outside,
-                "วันหยุด": holiday_days,
-                "ทำรายงาน": reports_done
-            })
-            
-        stats_df = pd.DataFrame(stats)
-        
-        def highlight_min_red(s):
-            is_min = s == s.min()
-            return ['background-color: #ffcccc; color: black' if v else '' for v in is_min]
 
-        def highlight_min_blue(s):
-            is_min = s == s.min()
-            return ['background-color: #cce5ff; color: black' if v else '' for v in is_min]
-            
-        def highlight_min_yellow(s):
-            is_min = s == s.min()
-            return ['background-color: #ffffe0; color: black' if v else '' for v in is_min]
-
-        styled_df = (stats_df.style
-                     .apply(highlight_min_red, subset=['วันหยุด'])
-                     .apply(highlight_min_blue, subset=['ทำรายงาน'])
-                     .apply(highlight_min_yellow, subset=['ปกติ (นอกเวลา)']))
-        
-        st.dataframe(
-            styled_df,
-            column_config={
-                "ชื่อเจ้าหน้าที่": st.column_config.TextColumn("ชื่อเจ้าหน้าที่", width=220),
-                "รวม": st.column_config.NumberColumn("รวม", width=75, alignment="center"),
-                "ปกติ (ในเวลา)": st.column_config.NumberColumn("ปกติ (ในเวลา)", width=105, alignment="center"),
-                "ปกติ (นอกเวลา)": st.column_config.NumberColumn("ปกติ (นอกเวลา)", width=115, alignment="center"),
-                "วันหยุด": st.column_config.NumberColumn("วันหยุด", width=85, alignment="center"),
-                "ทำรายงาน": st.column_config.NumberColumn("ทำรายงาน", width=90, alignment="center")
-            },
-            use_container_width=True,
-            hide_index=True,
-            height=500
-        )
-        
-        st.markdown("""
-        **คำอธิบายสีไฮไลท์ (ชี้เป้าคนที่ทำงานน้อยที่สุด):**
-        - <span style="background-color:#ffffe0; color:black; padding:2px 5px;"> สีเหลืองอ่อน </span>: ผู้ที่มีสถิติออกเวร **ปกติ (นอกเวลา)** น้อยที่สุด
-        - <span style="background-color:#ffcccc; color:black; padding:2px 5px;"> สีแดงอ่อน </span>: ผู้ที่มีสถิติออกเวร **วันหยุด** น้อยที่สุด
-        - <span style="background-color:#cce5ff; color:black; padding:2px 5px;"> สีฟ้าอ่อน </span>: ผู้ที่มีสถิติ **การทำรายงาน** น้อยที่สุด
-        """, unsafe_allow_html=True)
-
-        # 5. ประวัติภารกิจ & ระบบติดตามรายงาน/เบิกจ่าย (มีทั้ง Interactive Editor และ Overview ไฮไลท์สี)
-        st.divider()
-        st.subheader("📋 ประวัติภารกิจและการติดตามรายงาน")
-        
-        history_df = df_filtered[['Mission ID', 'Mission Name', 'Date', 'Time', 'Day Type', 'Dress Code', 'Officers', 'Reporter', 'Report Status', 'Additional Details']].copy()
-        history_df = history_df.sort_values(by=['Date', 'Time'], ascending=[True, True])
-        history_df.reset_index(drop=True, inplace=True)
-        history_df['Date'] = history_df['Date'].apply(to_thai_date)
-        history_df['Time'] = history_df['Time'].fillna('').astype(str).apply(lambda x: x[:5] if x else "")
-        history_df.rename(columns={
-            "Mission Name": "ชื่อภารกิจ",
-            "Date": "วันที่",
-            "Time": "เวลา",
-            "Day Type": "ประเภทวัน",
-            "Dress Code": "การแต่งกาย",
-            "Officers": "เจ้าหน้าที่ปฏิบัติงาน",
-            "Reporter": "ผู้ทำรายงานผล",
-            "Report Status": "สถานะรายงาน",
-            "Additional Details": "รายละเอียดเพิ่มเติม/การเบิกจ่าย"
-        }, inplace=True)
-        
-        tab_edit, tab_overview = st.tabs([
-            "✏️ จัดการสถานะรายงาน & การเบิกจ่าย (Interactive Editor)", 
-            "📑 ตารางภาพรวมพร้อมไฮไลท์สีสถานะ (Styler Overview)"
-        ])
-        
-        with tab_edit:
-            st.markdown("💡 **Tip:** ดับเบิ้ลคลิกที่ช่อง **'สถานะรายงาน'** หรือ **'รายละเอียดเพิ่มเติม/การเบิกจ่าย'** เพื่อแก้ไขข้อมูล แล้วกดปุ่มบันทึกด้านล่าง")
-            
-            edited_df = st.data_editor(
-                history_df,
-                column_config={
-                    "Mission ID": None, # ซ่อนไอดีไว้ไม่ต้องให้ User เห็น
-                    "ชื่อภารกิจ": st.column_config.TextColumn("ชื่อภารกิจ", width="large", disabled=True),
-                    "วันที่": st.column_config.TextColumn("วันที่", disabled=True),
-                    "เวลา": st.column_config.TextColumn("เวลา", disabled=True),
-                    "ประเภทวัน": st.column_config.TextColumn("ประเภทวัน", disabled=True),
-                    "การแต่งกาย": st.column_config.TextColumn("การแต่งกาย", width=95, disabled=True),
-                    "เจ้าหน้าที่ปฏิบัติงาน": st.column_config.TextColumn("เจ้าหน้าที่ปฏิบัติงาน", width="large", disabled=True),
-                    "ผู้ทำรายงานผล": st.column_config.TextColumn("ผู้ทำรายงานผล", disabled=True),
-                    "สถานะรายงาน": st.column_config.SelectboxColumn("สถานะรายงาน", options=["ยังไม่ส่ง", "ส่งแล้ว"], disabled=False),
-                    "รายละเอียดเพิ่มเติม/การเบิกจ่าย": st.column_config.TextColumn("รายละเอียดเพิ่มเติม/การเบิกจ่าย", width="large", disabled=False)
-                },
-                use_container_width=True,
-                hide_index=True,
-                key="report_editor"
-            )
-            
-            if st.session_state.get("report_editor") and st.session_state["report_editor"]["edited_rows"]:
-                if st.button("💾 ยืนยันการบันทึกการแก้ไขรายงาน", type="primary"):
-                    changes_count = 0
-                    edited_rows = st.session_state["report_editor"]["edited_rows"]
-                    
-                    for idx_str, changes in edited_rows.items():
-                        idx = int(idx_str)
-                        m_id = history_df.iloc[idx]['Mission ID']
-                        new_status = changes.get("สถานะรายงาน", history_df.iloc[idx]['สถานะรายงาน'])
-                        new_details = changes.get("รายละเอียดเพิ่มเติม/การเบิกจ่าย", history_df.iloc[idx]['รายละเอียดเพิ่มเติม/การเบิกจ่าย'])
-                        
-                        update_mission_details(m_id, new_status, new_details)
-                        changes_count += 1
-                    
-                    if changes_count > 0:
-                        st.success(f"อัปเดตข้อมูลรายงานสำเร็จ {changes_count} รายการ!")
-                        del st.session_state["report_editor"]
-                        st.cache_data.clear()
-                        time.sleep(1)
-                        st.rerun()
-                        
-        with tab_overview:
-            overview_df = df_filtered[['Date', 'Time', 'Mission Name', 'Dress Code', 'Officers', 'Reporter', 'Report Status', 'Additional Details', 'Approval Status']].copy()
-            overview_df = overview_df.sort_values(by=['Date', 'Time'], ascending=[True, True])
-            overview_df.reset_index(drop=True, inplace=True)
-            overview_df['Date'] = overview_df['Date'].apply(to_thai_date)
-            overview_df['Time'] = overview_df['Time'].fillna('').astype(str).apply(lambda x: x[:5] if x else "")
-            overview_df.rename(columns={
-                "Mission Name": "ชื่อภารกิจ",
-                "Date": "วันที่",
-                "Time": "เวลา",
-                "Dress Code": "การแต่งกาย",
-                "Officers": "เจ้าหน้าที่ปฏิบัติงาน",
-                "Reporter": "ผู้ทำรายงาน",
-                "Report Status": "สถานะรายงาน",
-                "Additional Details": "รายละเอียด/เบิกจ่าย",
-                "Approval Status": "สถานะการอนุมัติ"
-            }, inplace=True)
-            
-            def highlight_status(val):
-                if val == "ยังไม่ส่ง":
-                    return "background-color: #fee2e2; color: #991b1b; font-weight: 600;" # red highlight
-                elif val == "ส่งแล้ว":
-                    return "background-color: #dcfce7; color: #166534; font-weight: 600;" # green highlight
-                elif val == "อนุมัติแล้ว":
-                    return "background-color: #dcfce7; color: #166534; font-weight: 600;" # green highlight
-                elif val == "รอเห็นชอบ":
-                    return "background-color: #fef3c7; color: #92400e; font-weight: 600;" # amber highlight
-                return ""
-                
-            styled_overview = overview_df.style
-            if hasattr(styled_overview, 'map'):
-                styled_overview = styled_overview.map(highlight_status, subset=['สถานะรายงาน', 'สถานะการอนุมัติ'])
-            elif hasattr(styled_overview, 'applymap'):
-                styled_overview = styled_overview.applymap(highlight_status, subset=['สถานะรายงาน', 'สถานะการอนุมัติ'])
-                
-            st.dataframe(styled_overview, use_container_width=True, hide_index=True)
-            
-            st.markdown("""
-            **คำอธิบายสีสถานะ (Pandas Styler):**
-            - <span style="background-color:#fee2e2; color:#991b1b; padding:2px 8px; border-radius:4px; font-weight:600;">ยังไม่ส่ง</span> : ไฮไลท์สีแดงเตือนความจำว่ายังค้างส่งรายงานผล
-            - <span style="background-color:#dcfce7; color:#166534; padding:2px 8px; border-radius:4px; font-weight:600;">ส่งแล้ว</span> : ไฮไลท์สีเขียวแสดงว่าส่งรายงานผลเรียบร้อย
-            - <span style="background-color:#dcfce7; color:#166534; padding:2px 8px; border-radius:4px; font-weight:600;">อนุมัติแล้ว</span> : ไฮไลท์สีเขียวแสดงว่าภารกิจผ่านการอนุมัติแล้ว
-            - <span style="background-color:#fef3c7; color:#92400e; padding:2px 8px; border-radius:4px; font-weight:600;">รอเห็นชอบ</span> : ไฮไลท์สีส้มแสดงว่าภารกิจอยู่ระหว่างรอเห็นชอบ
-            """, unsafe_allow_html=True)
-        
+def render_dashboard(df):
+    st.markdown(DASHBOARD_REFRESH_CSS, unsafe_allow_html=True)
+    data = prepare_dashboard_data(df)
+    approved = data[data["Approval Status"] == "อนุมัติแล้ว"].copy()
+    today = bangkok_today()
+    filter_col, month_col = st.columns([1.2, 1])
+    with filter_col:
+        period = st.radio("🔍 มุมมองข้อมูล", ["สถิติสะสม (All-time)", "สถิติรายเดือน (Monthly)"],
+                          horizontal=True, key="dashboard_period", on_change=reset_history_page)
+    selected_month = None
+    df_filtered = approved
+    with month_col:
+        if period == "สถิติรายเดือน (Monthly)":
+            months = sorted(approved["Month-Year"].dropna().unique(), reverse=True)
+            if months:
+                selected_month = st.selectbox("📅 เลือกเดือน/ปี", months, format_func=to_thai_month_year,
+                                               key="dashboard_month", on_change=reset_history_page)
+                df_filtered = approved[approved["Month-Year"] == selected_month]
+            else:
+                st.caption("ยังไม่มีภารกิจที่ระบุเดือน")
+    period_caption = to_thai_month_year(selected_month) if selected_month else "ทุกช่วงเวลา"
+    pending = df_filtered[df_filtered["Report Status"] == "ยังไม่ส่ง"]
+    pending_past = int((pending["Date_Obj"] <= pd.Timestamp(today)).sum())
+    pending_future = int((pending["Date_Obj"] > pd.Timestamp(today)).sum())
+    pending_unknown = int(pending["Date_Obj"].isna().sum())
+    pending_caption = f"ที่ผ่านมา {pending_past:,} · ล่วงหน้า {pending_future:,}"
+    if pending_unknown:
+        pending_caption += f" · ไม่ระบุวันที่ {pending_unknown:,}"
+    count_col, approval_col, report_col = st.columns(3)
+    with count_col:
+        st.markdown(summary_card("🎯 ภารกิจที่อนุมัติแล้ว", len(df_filtered), period_caption), unsafe_allow_html=True)
+    with approval_col:
+        approval_count = int((data["Approval Status"] == "รอเห็นชอบ").sum())
+        approval_tone = "vip-summary-approval-pending" if approval_count else "vip-summary-approval"
+        st.markdown(summary_card("⏳ รอเห็นชอบ (Admin)", approval_count, "ทั้งระบบ", approval_tone), unsafe_allow_html=True)
+    with report_col:
+        with st.container(key="dashboard_summary_pending", gap=None):
+            st.button("📄 ยังไม่ส่งรายงาน →", key="show_pending_reports", on_click=show_pending_reports,
+                      help="ดูภารกิจที่ยังไม่ส่งรายงานในช่วงเวลาที่เลือก")
+            st.markdown(f'<div class="vip-summary-number">{len(pending):,}<small> รายการ</small></div>'
+                        f'<div class="vip-summary-caption">{escape(pending_caption)}</div>', unsafe_allow_html=True)
+    latest = filter_mission_history(approved, today)
+    if not latest.empty:
+        row = latest.iloc[0]
+        st.markdown('<div class="vip-latest"><div class="vip-latest-top"><span>ภารกิจล่าสุดที่ปฏิบัติงานแล้ว · ทั้งระบบ</span><strong>'
+                    + escape(mission_when(row)) + '</strong></div><div class="vip-latest-title">'
+                    + escape(mission_text(row["Mission Name"], "ยังไม่ระบุชื่อภารกิจ")) + '</div></div>', unsafe_allow_html=True)
     else:
-        st.info("ยังไม่มีข้อมูลสำหรับแสดงสถิติ กรุณาบันทึกข้อมูลก่อน")
+        st.info("ยังไม่มีภารกิจที่ปฏิบัติงานแล้ว")
+    if data.empty:
+        st.info("ยังไม่มีข้อมูลภารกิจ")
+    render_mission_history(df_filtered, today)
+    st.divider()
+    st.subheader("🚀 งานที่กำลังจะมาถึง (Upcoming Missions)")
+
+    upcoming_df = df_filtered.copy()
+    upcoming_df = upcoming_df[upcoming_df['Date_Obj'] >= pd.Timestamp(today)]
+
+    # เรียงลำดับจากวันที่ใกล้จะถึงที่สุดขึ้นก่อน (Ascending)
+    upcoming_df = upcoming_df.sort_values(by=['Date', 'Time'], ascending=[True, True])
+
+    if not upcoming_df.empty:
+        st.markdown("""
+    <style>
+    .vip-upcoming-card { font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 14px; line-height: 1.65; color: #142438; background: #ffffff; border: 1px solid #dce3ed; border-radius: 9px; padding: 18px; margin-bottom: 14px; box-sizing: border-box; }
+    .vip-upcoming-card * { box-sizing: border-box; }
+    .vip-upcoming-card .vip-upcoming-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .vip-upcoming-card .vip-upcoming-label { color: #203e87; font-size: 12px; font-weight: 500; }
+    .vip-upcoming-card .vip-upcoming-status { color: #246247; background: #eaf5ee; font-size: 12px; padding: 3px 8px; border-radius: 5px; white-space: nowrap; }
+    .vip-upcoming-card h3.vip-upcoming-title { font-size: 15px; font-weight: 500; line-height: 1.65; margin: 0; padding: 0; white-space: pre-line; overflow-wrap: anywhere; }
+    .vip-upcoming-card .vip-upcoming-info { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 12px; padding: 12px 0; border-top: 1px solid #dce3ed; border-bottom: 1px solid #dce3ed; }
+    .vip-upcoming-card .vip-upcoming-meta { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
+    .vip-upcoming-card .vip-upcoming-meta > span { flex: none; }
+    .vip-upcoming-card .vip-upcoming-meta > div { min-width: 0; overflow-wrap: anywhere; }
+    .vip-upcoming-card .vip-upcoming-meta-label { color: #596779; font-size: 12px; }
+    .vip-upcoming-card .vip-upcoming-datetime { font-size: 14px; font-weight: 700; }
+    .vip-upcoming-card .vip-upcoming-people { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; gap: 12px 22px; margin-top: 12px; }
+    .vip-upcoming-card ul.vip-upcoming-officers { list-style: none; padding: 0; margin: 2px 0 0; }
+    .vip-upcoming-card ul.vip-upcoming-officers li { padding: 0; margin: 0; }
+    .vip-upcoming-card .vip-upcoming-reporter { margin-top: 2px; }
+    @media (max-width: 560px) {
+      .vip-upcoming-card { padding: 15px; }
+      .vip-upcoming-card .vip-upcoming-info { flex-direction: column; gap: 9px; }
+      .vip-upcoming-card .vip-upcoming-people { grid-template-columns: minmax(0, 1fr); }
+    }
+    </style>
+    """, unsafe_allow_html=True)
+        for position, (_, mission) in enumerate(upcoming_df.iterrows()):
+            st.markdown(build_upcoming_mission_card(mission, is_next=position == 0), unsafe_allow_html=True)
+    else:
+        st.info("🎉 ไม่มีภารกิจที่กำลังจะมาถึงในช่วงเวลานี้")
+
+
+    st.divider()
+    st.subheader("🏆 สถิติการปฏิบัติงาน (Leaderboard)")
+
+    stats = []
+    for officer in OFFICERS:
+        officer_missions = df_filtered[df_filtered['Officers'].fillna('').str.contains(officer, regex=False)]
+        total_missions = len(officer_missions)
+
+        normal_inside = len(officer_missions[officer_missions['Day Type'] == 'วันทำงานปกติ (ในเวลา)'])
+        normal_outside = len(officer_missions[officer_missions['Day Type'] == 'วันทำงานปกติ (นอกเวลา)'])
+
+        holiday_days = len(officer_missions[officer_missions['Day Type'] == 'วันหยุด'])
+        reports_done = len(df_filtered[df_filtered['Reporter'] == officer])
+        stats.append({
+            "ชื่อเจ้าหน้าที่": officer,
+            "รวม": total_missions,
+            "ปกติ (ในเวลา)": normal_inside,
+            "ปกติ (นอกเวลา)": normal_outside,
+            "วันหยุด": holiday_days,
+            "ทำรายงาน": reports_done
+        })
+
+    stats_df = pd.DataFrame(stats)
+
+    def highlight_min_red(s):
+        is_min = s == s.min()
+        return ['background-color: #ffcccc; color: black' if v else '' for v in is_min]
+
+    def highlight_min_blue(s):
+        is_min = s == s.min()
+        return ['background-color: #cce5ff; color: black' if v else '' for v in is_min]
+
+    def highlight_min_yellow(s):
+        is_min = s == s.min()
+        return ['background-color: #ffffe0; color: black' if v else '' for v in is_min]
+
+    styled_df = (stats_df.style
+                 .apply(highlight_min_red, subset=['วันหยุด'])
+                 .apply(highlight_min_blue, subset=['ทำรายงาน'])
+                 .apply(highlight_min_yellow, subset=['ปกติ (นอกเวลา)'])
+                 .set_properties(subset=['รวม'], **{'font-weight': '700'}))
+
+    st.dataframe(
+        styled_df,
+        column_config={
+            "ชื่อเจ้าหน้าที่": st.column_config.TextColumn("ชื่อเจ้าหน้าที่", width=270),
+            "รวม": st.column_config.NumberColumn("รวม", width=65, alignment="center"),
+            "ปกติ (ในเวลา)": st.column_config.NumberColumn("ในเวลา", help="วันทำงานปกติ (ในเวลา)", width=90, alignment="center"),
+            "ปกติ (นอกเวลา)": st.column_config.NumberColumn("นอกเวลา", help="วันทำงานปกติ (นอกเวลา)", width=95, alignment="center"),
+            "วันหยุด": st.column_config.NumberColumn("วันหยุด", width=85, alignment="center"),
+            "ทำรายงาน": st.column_config.NumberColumn("ทำรายงาน", help="จำนวนครั้งที่ได้รับมอบหมายเป็นผู้ทำรายงานผล", width=100, alignment="center")
+        },
+        width=760,
+        hide_index=True,
+        height=36 + len(stats_df) * 30,
+        row_height=30
+    )
+
+    st.markdown('<div class="vip-leaderboard-legend"><span>ค่าน้อยที่สุด:</span><span><b style="background:#ffffe0">นอกเวลา</b></span><span><b style="background:#ffcccc">วันหยุด</b></span><span><b style="background:#cce5ff">ทำรายงาน</b></span></div>', unsafe_allow_html=True)
+    st.caption("ทำรายงาน = จำนวนครั้งที่ได้รับมอบหมายเป็นผู้ทำรายงานผล")
 
 # ==========================================
 # 5. UI Components (Main Structure)
