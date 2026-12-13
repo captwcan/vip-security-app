@@ -6,6 +6,7 @@ import uuid
 import os
 from datetime import datetime
 import time
+from html import escape
 
 # ==========================================
 # 1. Configuration & Constants
@@ -293,6 +294,41 @@ def delete_mission(mission_id):
 # ==========================================
 # 4. ฟังก์ชันแสดงตาราง Dashboard (สามารถนำไปใช้ซ้ำได้)
 # ==========================================
+def build_upcoming_mission_card(row, is_next=False):
+    def display_text(value, default="ยังไม่ระบุ"):
+        if value is None or pd.isna(value):
+            return default
+        value = str(value).strip()
+        return value or default
+
+    date_label = to_thai_date(row.get("Date")) or "ยังไม่ระบุวันที่"
+    time_label = display_text(row.get("Time"), "")[:5]
+    when = f"{date_label} · {time_label} น." if time_label else f"{date_label} · ยังไม่ระบุเวลา"
+    officers = [name.strip() for name in display_text(row.get("Officers"), "").split(",") if name.strip()]
+    officers_label = f"เจ้าหน้าที่ปฏิบัติงาน · {len(officers)} คน" if officers else "เจ้าหน้าที่ปฏิบัติงาน"
+    officers_html = "".join(f"<li>{escape(name)}</li>" for name in officers) or "<li>ยังไม่ระบุ</li>"
+    label = "ภารกิจถัดไป" if is_next else "ภารกิจที่กำลังจะมาถึง"
+    return "".join([
+        '<article class="vip-upcoming-card" aria-label="ภารกิจวันที่ ', escape(when), '">',
+        '<div class="vip-upcoming-top"><span class="vip-upcoming-label">📌 ', label, '</span>',
+        '<span class="vip-upcoming-status">✓ อนุมัติแล้ว</span></div>',
+        '<h3 class="vip-upcoming-title">', escape(display_text(row.get("Mission Name"), "ยังไม่ระบุชื่อภารกิจ")), '</h3>',
+        '<div class="vip-upcoming-info">',
+        '<div class="vip-upcoming-meta"><span aria-hidden="true">📅</span><div>',
+        '<div class="vip-upcoming-meta-label">วัน / เวลา</div><strong class="vip-upcoming-datetime">', escape(when), '</strong></div></div>',
+        '<div class="vip-upcoming-meta"><span aria-hidden="true">🏷️</span><div>',
+        '<div class="vip-upcoming-meta-label">ประเภทวัน</div><div>', escape(display_text(row.get("Day Type"))), '</div></div></div>',
+        '<div class="vip-upcoming-meta"><span aria-hidden="true">👔</span><div>',
+        '<div class="vip-upcoming-meta-label">การแต่งกาย</div><div>', escape(display_text(row.get("Dress Code"), "ชุดสูท")), '</div></div></div></div>',
+        '<div class="vip-upcoming-people">',
+        '<div class="vip-upcoming-meta"><span aria-hidden="true">👮</span><div>',
+        '<div class="vip-upcoming-meta-label">', officers_label, '</div><ul class="vip-upcoming-officers">', officers_html, '</ul></div></div>',
+        '<div class="vip-upcoming-meta"><span aria-hidden="true">📝</span><div>',
+        '<div class="vip-upcoming-meta-label">ผู้ทำรายงานผล</div><div class="vip-upcoming-reporter">', escape(display_text(row.get("Reporter"))), '</div></div></div>',
+        '</div></article>',
+    ])
+
+
 def render_dashboard(df):
     if not df.empty:
         # 1. ส่วนตัวกรองข้อมูล (Filter Bar)
@@ -398,31 +434,33 @@ def render_dashboard(df):
         upcoming_df = upcoming_df.sort_values(by=['Date', 'Time'], ascending=[True, True])
         
         if not upcoming_df.empty:
-            upcoming_display = upcoming_df[['Date', 'Time', 'Mission Name', 'Dress Code', 'Officers', 'Reporter']].copy()
-            upcoming_display['Date'] = upcoming_display['Date'].apply(to_thai_date)
-            upcoming_display['Time'] = upcoming_display['Time'].fillna('').astype(str).apply(lambda x: x[:5] if x else "")
-            upcoming_display.rename(columns={
-                "Date": "วันที่",
-                "Time": "เวลา",
-                "Mission Name": "ชื่อภารกิจ",
-                "Dress Code": "การแต่งกาย",
-                "Officers": "เจ้าหน้าที่ปฏิบัติงาน",
-                "Reporter": "เจ้าหน้าที่ผู้ทำรายงาน"
-            }, inplace=True)
-            
-            st.dataframe(
-                upcoming_display,
-                column_config={
-                    "วันที่": st.column_config.TextColumn("วันที่", width=115),
-                    "เวลา": st.column_config.TextColumn("เวลา", width=65),
-                    "ชื่อภารกิจ": st.column_config.TextColumn("ชื่อภารกิจ", width="large"),
-                    "การแต่งกาย": st.column_config.TextColumn("การแต่งกาย", width=95),
-                    "เจ้าหน้าที่ปฏิบัติงาน": st.column_config.TextColumn("เจ้าหน้าที่ปฏิบัติงาน", width="large"),
-                    "เจ้าหน้าที่ผู้ทำรายงาน": st.column_config.TextColumn("เจ้าหน้าที่ผู้ทำรายงาน", width=150)
-                },
-                use_container_width=True,
-                hide_index=True
-            )
+            st.markdown("""
+<style>
+.vip-upcoming-card { font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 14px; line-height: 1.65; color: #142438; background: #ffffff; border: 1px solid #dce3ed; border-radius: 9px; padding: 18px; margin-bottom: 14px; box-sizing: border-box; }
+.vip-upcoming-card * { box-sizing: border-box; }
+.vip-upcoming-card .vip-upcoming-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.vip-upcoming-card .vip-upcoming-label { color: #203e87; font-size: 12px; font-weight: 500; }
+.vip-upcoming-card .vip-upcoming-status { color: #246247; background: #eaf5ee; font-size: 12px; padding: 3px 8px; border-radius: 5px; white-space: nowrap; }
+.vip-upcoming-card h3.vip-upcoming-title { font-size: 15px; font-weight: 500; line-height: 1.65; margin: 0; padding: 0; white-space: pre-line; overflow-wrap: anywhere; }
+.vip-upcoming-card .vip-upcoming-info { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 12px; padding: 12px 0; border-top: 1px solid #dce3ed; border-bottom: 1px solid #dce3ed; }
+.vip-upcoming-card .vip-upcoming-meta { display: flex; align-items: flex-start; gap: 7px; min-width: 0; }
+.vip-upcoming-card .vip-upcoming-meta > span { flex: none; }
+.vip-upcoming-card .vip-upcoming-meta > div { min-width: 0; overflow-wrap: anywhere; }
+.vip-upcoming-card .vip-upcoming-meta-label { color: #596779; font-size: 12px; }
+.vip-upcoming-card .vip-upcoming-datetime { font-size: 14px; font-weight: 700; }
+.vip-upcoming-card .vip-upcoming-people { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; gap: 12px 22px; margin-top: 12px; }
+.vip-upcoming-card ul.vip-upcoming-officers { list-style: none; padding: 0; margin: 2px 0 0; }
+.vip-upcoming-card ul.vip-upcoming-officers li { padding: 0; margin: 0; }
+.vip-upcoming-card .vip-upcoming-reporter { margin-top: 2px; }
+@media (max-width: 560px) {
+  .vip-upcoming-card { padding: 15px; }
+  .vip-upcoming-card .vip-upcoming-info { flex-direction: column; gap: 9px; }
+  .vip-upcoming-card .vip-upcoming-people { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+""", unsafe_allow_html=True)
+            for position, (_, mission) in enumerate(upcoming_df.iterrows()):
+                st.markdown(build_upcoming_mission_card(mission, is_next=position == 0), unsafe_allow_html=True)
         else:
             st.info("🎉 ไม่มีภารกิจที่กำลังจะมาถึงในช่วงเวลานี้")
 
