@@ -267,18 +267,16 @@ def approve_mission(mission_id):
         st.cache_data.clear()
 
 def update_mission_details(mission_id, status, details):
-    if not st.session_state.get("is_admin", False):
-        st.error("กรุณาเข้าสู่ระบบ Admin เพื่ออัปเดตรายงาน")
-        return False
+    """Save report status and notes for staff without requiring Admin login."""
     if not sheet:
         st.error("ไม่สามารถอัปเดตได้: ยังไม่ได้เชื่อมต่อ Google Sheets")
         return False
-    if not str(mission_id).strip() or status not in ("ยังไม่ส่ง", "ส่งแล้ว"):
+    if not mission_id or not str(mission_id).strip() or status not in ("ยังไม่ส่ง", "ส่งแล้ว"):
         st.error("ข้อมูลรายงานไม่ถูกต้อง กรุณาโหลดข้อมูลใหม่")
         return False
     try:
         cell = sheet.find(str(mission_id), in_column=1, case_sensitive=True)
-        if cell is None:
+        if cell is None or cell.row <= 1:
             st.error("ไม่พบภารกิจนี้ กรุณาโหลดข้อมูลใหม่")
             return False
         # Save both fields together and keep notes as literal text.
@@ -288,28 +286,6 @@ def update_mission_details(mission_id, status, details):
         return True
     except Exception:
         st.error("บันทึกรายงานไม่สำเร็จ กรุณาลองอีกครั้ง ข้อมูลที่กรอกยังอยู่ในฟอร์ม")
-        return False
-
-
-def update_mission_notes(mission_id, details):
-    """Allow staff to update notes only; report status remains a separate admin action."""
-    if not sheet:
-        st.error("ไม่สามารถบันทึกได้: ยังไม่ได้เชื่อมต่อ Google Sheets")
-        return False
-    if not mission_id or not str(mission_id).strip():
-        st.error("ไม่พบรหัสภารกิจ กรุณาโหลดข้อมูลใหม่")
-        return False
-    try:
-        cell = sheet.find(str(mission_id), in_column=1, case_sensitive=True)
-        if cell is None or cell.row <= 1:
-            st.error("ไม่พบภารกิจนี้ กรุณาโหลดข้อมูลใหม่")
-            return False
-        # Column I only: a staff save must not overwrite the report status in H.
-        sheet.update(range_name=f"I{cell.row}", values=[[str(details)]], value_input_option="RAW")
-        get_data.clear()
-        return True
-    except Exception:
-        st.error("บันทึกรายละเอียดไม่สำเร็จ กรุณาลองอีกครั้ง ข้อมูลที่กรอกยังอยู่ในฟอร์ม")
         return False
 
 
@@ -483,8 +459,7 @@ def render_mission_history(data, today):
         token = uuid.uuid5(uuid.NAMESPACE_URL, mission_id or str(row.name)).hex
         with st.container(key=f"mission_report_{token}", border=True):
             st.markdown(build_history_header(row, today), unsafe_allow_html=True)
-            is_admin = st.session_state.get("is_admin", False)
-            with st.expander("รายละเอียด / อัปเดตรายงาน" if is_admin else "รายละเอียด / แก้ไขการเบิกจ่าย"):
+            with st.expander("รายละเอียด / อัปเดตรายงาน"):
                 officers = [name.strip() for name in row["Officers"].split(",") if name.strip()]
                 officer_html = "".join(f"<li>{escape(name)}</li>" for name in officers) or "<li>ยังไม่ระบุ</li>"
                 st.markdown(''.join([
@@ -496,22 +471,14 @@ def render_mission_history(data, today):
                 if mission_id:
                     form_key = f"report_{token}"
                     with st.form(form_key, border=False):
-                        if is_admin:
-                            new_status = st.selectbox("สถานะรายงาน", ["ยังไม่ส่ง", "ส่งแล้ว"],
-                                                      index=1 if row["Report Status"] == "ส่งแล้ว" else 0, key=form_key + "_status")
-                        else:
-                            st.caption("สถานะรายงาน: " + mission_text(row["Report Status"]))
+                        new_status = st.selectbox("สถานะรายงาน", ["ยังไม่ส่ง", "ส่งแล้ว"],
+                                                  index=1 if row["Report Status"] == "ส่งแล้ว" else 0, key=form_key + "_status")
                         new_details = st.text_area("รายละเอียดเพิ่มเติม / การเบิกจ่าย", value=row["Additional Details"],
                                                    height=90, key=form_key + "_details")
-                        save_label = "💾 บันทึกรายงานภารกิจนี้" if is_admin else "💾 บันทึกรายละเอียด / การเบิกจ่าย"
-                        submitted = st.form_submit_button(save_label, type="primary")
-                    if submitted:
-                        saved = (update_mission_details(mission_id, new_status, new_details) if is_admin
-                                 else update_mission_notes(mission_id, new_details))
-                        if saved:
-                            st.session_state["report_saved"] = ("บันทึกรายงานภารกิจเรียบร้อยแล้ว" if is_admin
-                                                                else "บันทึกรายละเอียดเพิ่มเติม / การเบิกจ่ายเรียบร้อยแล้ว")
-                            st.rerun()
+                        submitted = st.form_submit_button("💾 บันทึกรายงานภารกิจนี้", type="primary")
+                    if submitted and update_mission_details(mission_id, new_status, new_details):
+                        st.session_state["report_saved"] = "บันทึกรายงานภารกิจเรียบร้อยแล้ว"
+                        st.rerun()
                 else:
                     st.markdown('<div class="vip-history-notes"><span>รายละเอียดเพิ่มเติม / การเบิกจ่าย</span>'
                                 + escape(mission_text(row["Additional Details"], "ไม่มีข้อมูลเพิ่มเติม")) + '</div>', unsafe_allow_html=True)
